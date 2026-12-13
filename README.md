@@ -78,6 +78,7 @@ The bridge listens only on loopback and uses a randomly generated authentication
 - Cache hits are not guaranteed, and session continuity may be lost when restarting Codex, switching models or effort, or compacting a conversation.
 - The advertised context window and compaction threshold are integration settings, not guarantees of the provider's effective context capacity.
 - The integration requires subscription authentication and is tied to a particular Codex release and installation layout.
+- Model inputs while something is running may be delayed by a substantial period.
 
 ChatGPT connector tool schemas can also consume a considerable amount of initial context. If you do not need them, run `codex features disable apps` and start a new session. This affects both stock and patched Codex, but leaves separately configured MCP servers and local skills available. Run `codex features enable apps` to restore the import.
 
