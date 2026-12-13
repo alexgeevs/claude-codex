@@ -24,6 +24,11 @@ fi
   # The release archive ships a lockfile with 0.0.0 for the workspace packages.
   # Cargo reconciles those entries with the tagged workspace version.
   CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=symbols \
-    cargo +1.99.1 build --jobs "${CARGO_BUILD_JOBS:-4}" --bin codex -p codex-cli
+    cargo +1.99.1 build --jobs "${CARGO_BUILD_JOBS:-4}" \
+      -p codex-cli --bin codex -p codex-code-mode-host --bin codex-code-mode-host
 )
-install -m 700 "$src/codex-rs/target/debug/codex" bin/codex
+staging=$(mktemp -d bin/.build.XXXXXXXX)
+trap 'rm -rf -- "$staging"' EXIT
+install -m 700 "$src/codex-rs/target/debug/"{codex,codex-code-mode-host} "$staging/"
+mv -f "$staging/codex-code-mode-host" bin/codex-code-mode-host
+mv -f "$staging/codex" bin/codex

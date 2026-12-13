@@ -8,6 +8,12 @@ Run `codex`, open `/model`, select a Claude model and choose an effort. The pick
 
 Selecting a different provider in a conversation sends the retained conversation, instructions and tool results to that provider on the next request. Use a new chat for work that should stay with one provider. Claude models have text input only. Earlier images have an omission marker where present. OpenAI-hosted web search and image generation are unavailable through this adapter.
 
+## Control the initial context
+
+Codex can import all ChatGPT connector tools. On a large account those schemas can dominate the context before the first message. To turn off that import for both the patched and stock CLIs, run `codex features disable apps` and start a new session. This keeps separately configured MCP servers and local skills. It leaves the connections in ChatGPT alone. To restore the import, run `codex features enable apps`. Installation leaves this preference to the user.
+
+The SDK uses the launch directory or the explicit `--cd` directory. The bridge removes the stock GPT identity sentence from the Claude copy of the developer preamble after a model switch. It leaves the underlying Codex history intact.
+
 ## Architecture
 
 * `codex.patch` overlays the model list in memory. It routes the listed Claude models on Codex's OpenAI provider to a per-process loopback Responses endpoint. GPT uses its existing transport. The local route uses a separate random bearer and a direct HTTP client. The launcher variables are filtered from tool environments.
@@ -29,7 +35,7 @@ codex --version
 codex
 ```
 
-The installer builds when `bin/codex` is missing, runs the tests, and places the launcher in `~/.local/bin` and the implementation in `~/.local/share/codex-claude`. It will refuse to overwrite an unrelated `~/.local/bin/codex`. Use `./build.sh` explicitly after modifying the Rust patch. The build verifies the tagged source archive and uses Cargo's development profile with debug symbols stripped. Build products, dependencies, usage metadata, personal settings and credentials are excluded from this repository.
+The installer includes the matching Codex code-mode host and uses bundled ripgrep when available. It builds when `bin/codex` is missing, runs the tests, and places the launcher in `~/.local/bin` and the implementation in `~/.local/share/codex-claude`. It will refuse to overwrite an unrelated `~/.local/bin/codex`. Use `./build.sh` explicitly after modifying the Rust patch. The build verifies the tagged source archive and uses Cargo's development profile with debug symbols stripped. Build products, dependencies, usage metadata, personal settings and credentials are excluded from this repository.
 
 An optional local `quota.mjs` alongside the installed `bridge` directory can export synchronous `check(weeklyReserve, fiveHourReserve)` and `record(rateLimitInfo)` functions. A nonempty refusal string stops inference. The personal quota policy is outside this repository.
 

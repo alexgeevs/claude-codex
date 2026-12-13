@@ -1,6 +1,6 @@
 // node --test wire-cache.test.mjs (installed Claude SDK and CLI, loopback only)
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -36,6 +36,7 @@ function streamReply(res, { text, thinking, cached = 0 }) {
 async function wire(answer, run) {
   const { query } = await import(sdk)
   const home = await mkdtemp(join(tmpdir(), 'claude-wire-cache-'))
+  await writeFile(join(home,'CLAUDE.md'), 'unexpected-workspace-injection-123')
   const requests = []
   const endpoint = createServer(async (req, res) => {
     if (req.method !== 'POST' || new URL(req.url, 'http://127.0.0.1').pathname !== '/v1/messages') {
@@ -87,6 +88,7 @@ async function wire(answer, run) {
       return Object.assign(events.at(-1).response.output, { usage: events.at(-1).response.usage, raw })
     }
     await run(post, requests)
+    assert.ok(!JSON.stringify(requests).includes('unexpected-workspace-injection-123'))
   } finally {
     await door?.close()
     await new Promise(resolve => { endpoint.close(resolve); endpoint.closeAllConnections() })

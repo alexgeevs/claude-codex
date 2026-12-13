@@ -149,3 +149,12 @@ test('a Codex session keeps one SDK query, appends only new items and restarts o
     assert.match(turns[3], /:user>>\nchanged\n[^]*:user>>\ntwo$/)
   } finally { await door.close() }
 })
+
+test('a switched conversation keeps developer instructions and user text without the GPT identity', () => {
+  const text = 'You are Codex, an agent based on GPT-6. Preserve this instruction.'
+  const input = [{role:'developer',content:text},{role:'user',content:text}]
+  const job = prepare(request({input}),[fable],'test')
+  assert.equal(job.prompt[0].text,'<<test:developer>>\nPreserve this instruction.')
+  assert.ok(job.prompt[1].text.endsWith(text))
+  assert.equal(input[0].content,text)
+})
