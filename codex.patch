@@ -1,0 +1,619 @@
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+index 8216d3d..9b77c9a 100644
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -192,6 +192,81 @@ const MEMORIES_SUMMARIZE_ENDPOINT: &str = "/memories/trace_summarize";
+ pub(crate) const WEBSOCKET_CONNECT_TIMEOUT: Duration =
+     Duration::from_millis(DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS);
+ 
++pub(crate) fn uses_local_claude(provider: &ModelProviderInfo, model_slug: &str) -> bool {
++    // Never take over a separately configured provider, even for the same model name.
++    static LOCAL: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
++        std::env::var("CODEX_LOCAL_CLAUDE_MODELS")
++            .ok()
++            .and_then(|json| {
++                serde_json::from_str::<codex_protocol::openai_models::ModelsResponse>(&json).ok()
++            })
++            .map(|catalog| catalog.models.into_iter().map(|m| m.slug).collect())
++            .unwrap_or_default()
++    });
++    provider.is_openai()
++        && model_slug.starts_with("claude-")
++        && LOCAL.iter().any(|slug| slug == model_slug)
++}
++
++struct LocalClaudeAuth(HeaderValue);
++
++impl AuthProvider for LocalClaudeAuth {
++    fn add_auth_headers(
++        &self,
++        headers: &mut ApiHeaderMap,
++    ) -> std::result::Result<(), codex_api::AuthError> {
++        headers.insert(http::header::AUTHORIZATION, self.0.clone());
++        Ok(())
++    }
++}
++
++fn local_claude_client() -> Result<ApiResponsesClient<codex_api::ReqwestTransport>> {
++    const PORT_ENV: &str = "CODEX_LOCAL_CLAUDE_PORT";
++    const TOKEN_ENV: &str = "CODEX_LOCAL_CLAUDE_TOKEN";
++    let port = std::env::var(PORT_ENV)
++        .ok()
++        .and_then(|value| value.parse::<u16>().ok())
++        .filter(|port| *port != 0)
++        .ok_or_else(|| CodexErr::InvalidRequest(format!("Missing or invalid {PORT_ENV}")))?;
++    let token = std::env::var(TOKEN_ENV)
++        .ok()
++        .filter(|token| {
++            !token.is_empty()
++                && token.bytes().all(|byte| {
++                    byte.is_ascii_alphanumeric()
++                        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
++                })
++        })
++        .ok_or_else(|| CodexErr::InvalidRequest(format!("Missing or invalid {TOKEN_ENV}")))?;
++    let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
++        .map_err(|_| CodexErr::InvalidRequest(format!("Invalid {TOKEN_ENV}")))?;
++    authorization.set_sensitive(true);
++    let http_client = codex_http_client::HttpClientBuilder::new()
++        .without_redirects()
++        .without_request_logging()
++        .build_direct()
++        .map_err(std::io::Error::from)?;
++    let provider = ApiProvider {
++        name: "Local Claude".to_string(),
++        base_url: format!("http://127.0.0.1:{port}/v1"),
++        query_params: None,
++        headers: ApiHeaderMap::new(),
++        retry: codex_api::RetryConfig {
++            max_attempts: 0,
++            base_delay: Duration::ZERO,
++            retry_429: false,
++            retry_5xx: false,
++            retry_transport: false,
++        },
++        stream_idle_timeout: Duration::from_secs(300),
++    };
++    Ok(ApiResponsesClient::new(
++        codex_api::ReqwestTransport::from_http_client(http_client),
++        provider,
++        Arc::new(LocalClaudeAuth(authorization)),
++    ))
++}
++
+ fn session_telemetry_for_request(
+     session_telemetry: &SessionTelemetry,
+     request: &ResponsesApiRequest,
+@@ -744,7 +819,8 @@ impl ModelClient {
+     }
+ 
+     pub(crate) fn reasoning_effort_override_enabled(&self, model_info: &ModelInfo) -> bool {
+-        self.state.reasoning_effort_override_enabled
++        !uses_local_claude(self.state.provider.info(), &model_info.slug)
++            && self.state.reasoning_effort_override_enabled
+             && self.state.provider.info().is_openai()
+             && model_info.supports_reasoning_effort_updates
+     }
+@@ -1236,18 +1312,20 @@ impl ModelClient {
+         effort: Option<ReasoningEffortConfig>,
+         summary: ReasoningSummaryConfig,
+     ) -> Reasoning {
++        let local_claude = uses_local_claude(self.state.provider.info(), &model_info.slug);
+         Reasoning {
+             effort: effort
+                 .or_else(|| model_info.default_reasoning_level.clone())
++                .or_else(|| local_claude.then(ReasoningEffortConfig::default))
+                 .map(|effort| model_info.resolve_reasoning_effort(effort)),
+-            summary: (self.state.provider.capabilities().reasoning_summaries
++            summary: (!local_claude
++                && self.state.provider.capabilities().reasoning_summaries
+                 && model_info.supports_reasoning_summary_parameter
+                 && summary != ReasoningSummaryConfig::None)
+                 .then_some(summary),
+             // When Responses Lite is disabled, omit context so Responses uses the default,
+             // which is currently `current_turn`.
+-            context: model_info
+-                .use_responses_lite
++            context: (model_info.use_responses_lite && !local_claude)
+                 .then_some(ReasoningContext::AllTurns),
+         }
+     }
+@@ -1263,6 +1341,8 @@ impl ModelClient {
+         responses_metadata: &CodexResponsesMetadata,
+         include_internal: bool,
+     ) -> Result<ResponsesApiRequest> {
++        let local_claude = uses_local_claude(self.state.provider.info(), &model_info.slug);
++        let use_responses_lite = model_info.use_responses_lite && !local_claude;
+         let mut input = prompt.get_formatted_input_for_request(model_info);
+         if !self.reasoning_effort_override_enabled(model_info) {
+             // Unsupported models and disabled overrides must also accept saved history.
+@@ -1281,7 +1361,7 @@ impl ModelClient {
+                 }
+             });
+         }
+-        let is_openai = self.state.provider.info().is_openai();
++        let is_openai = !local_claude && self.state.provider.info().is_openai();
+         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
+         let mut prefix = Vec::new();
+         let replay_tool = responses_metadata.guardian_replay_tool.as_deref();
+@@ -1290,7 +1370,7 @@ impl ModelClient {
+                 "Encrypted MCP review requires OpenAI Responses".to_owned(),
+             ));
+         }
+-        let tools = if model_info.use_responses_lite || replay_tool.is_some() {
++        let tools = if use_responses_lite || replay_tool.is_some() {
+             // Responses uses deferred top-level tools to decrypt historical calls.
+             // Putting those tools in additional_tools would activate them. An
+             // additional_tools item also permits deferral without tool_search.
+@@ -1322,7 +1402,7 @@ impl ModelClient {
+             prefix.push(instructions);
+         }
+         input.splice(0..0, prefix);
+-        if !model_info.use_responses_lite {
++        if !use_responses_lite {
+             // Only RLite accepts per-content attribution until the Responses API schema expands.
+             for item in &mut input {
+                 item.clear_content_item_metadata();
+@@ -1403,7 +1483,7 @@ impl ModelClient {
+             input,
+             tools,
+             tool_choice: "auto".to_string(),
+-            parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
++            parallel_tool_calls: prompt.parallel_tool_calls && !use_responses_lite,
+             reasoning: Some(reasoning),
+             store: false,
+             stream: true,
+@@ -1934,7 +2014,8 @@ impl ModelClientSession {
+         responses_metadata: &CodexResponsesMetadata,
+     ) -> Result<()> {
+         // Runtime admission belongs to the request that will use the connection.
+-        if !self.client.responses_websocket_enabled()
++        if uses_local_claude(self.client.state.provider.info(), &model_info.slug)
++            || !self.client.responses_websocket_enabled()
+             || self.client.state.provider.runtime_auth().is_some()
+         {
+             return Ok(());
+@@ -2123,6 +2204,80 @@ impl ModelClientSession {
+ }
+ 
+ impl ResponsesHttpExecutor<'_> {
++    async fn stream_local_claude(
++        &self,
++        prompt: &Arc<Prompt>,
++        model_info: &ModelInfo,
++        session_telemetry: &SessionTelemetry,
++        sampling: SamplingOptions,
++        responses_metadata: &CodexResponsesMetadata,
++        inference_trace: &InferenceTraceContext,
++    ) -> Result<OpenedModelResponse> {
++        self.client
++            .validate_required_cyber_access_program(/*programs*/ None)?;
++        let api_client = local_claude_client()?;
++        let mut request = self.client.build_responses_request(
++            prompt,
++            model_info,
++            sampling.reasoning_effort,
++            ReasoningSummaryConfig::None,
++            /*service_tier*/ None,
++            responses_metadata,
++            /*include_internal*/ false,
++        )?;
++        request.include.clear();
++        request.prompt_cache_key = None;
++        request.prompt_cache_options = None;
++        let history_ids = inference_trace.stripped_output_ids(&request.input);
++        self.client
++            .prepare_response_items_for_request(&mut request.input);
++        let kind = codex_extension_api::ModelRequestKind::Generation;
++        let thread_id = self.client.state.thread_id.to_string();
++        crate::model_request::check_budget(&self.client.request_contributors, &thread_id, kind)
++            .await?;
++        self.client.check_generation_start(responses_metadata)?;
++        let interceptors = crate::model_request::prepare(
++            &self.client.request_contributors,
++            &thread_id,
++            &model_info.slug,
++            kind,
++            &mut request.client_metadata,
++        );
++        request.client_metadata = None;
++        let mut options = ApiResponsesOptions::default();
++        options.extra_headers.insert(
++            "session_id",
++            HeaderValue::from_str(&thread_id).expect("thread IDs are valid header values"),
++        );
++        let telemetry = session_telemetry_for_request(session_telemetry, &request);
++        let trace = inference_trace.start_attempt();
++        let stream = api_client
++            .stream_request_with_observer(request, options, |wire| {
++                trace.record_started(
++                    wire.clone(),
++                    self.client.prepared_prompt_for_trace(&trace, prompt),
++                    history_ids,
++                    || Ok(None),
++                );
++            })
++            .await
++            .map_err(|err| {
++                let debug = extract_response_debug_context_from_api_error(&err);
++                let err = codex_api::map_api_error(err);
++                trace.record_failed(&err, debug.request_id.as_deref(), &[]);
++                err
++            })?;
++        Ok(OpenedModelResponse {
++            stream,
++            wait_for_output: false,
++            telemetry,
++            trace,
++            client: Arc::clone(&self.client.state),
++            interceptors,
++            continuation: None,
++        })
++    }
++
+     fn responses_request_compression(&self, auth: Option<&CodexAuth>) -> Compression {
+         if self.client.state.enable_request_compression
+             && auth.is_some_and(CodexAuth::uses_codex_backend)
+@@ -2163,6 +2318,18 @@ impl ResponsesHttpExecutor<'_> {
+         responses_metadata: &CodexResponsesMetadata,
+         inference_trace: &InferenceTraceContext,
+     ) -> Result<OpenedModelResponse> {
++        if uses_local_claude(self.client.state.provider.info(), &model_info.slug) {
++            return self
++                .stream_local_claude(
++                    prompt,
++                    model_info,
++                    session_telemetry,
++                    sampling,
++                    responses_metadata,
++                    inference_trace,
++                )
++                .await;
++        }
+         let auth_manager = self.client.state.provider.auth_manager();
+         let mut auth_recovery = auth_manager
+             .as_ref()
+@@ -2843,7 +3010,9 @@ impl ModelClientSession {
+         responses_metadata: &CodexResponsesMetadata,
+         reuse_response: bool,
+     ) -> Result<()> {
+-        if !self.client.responses_websocket_enabled() {
++        if uses_local_claude(self.client.state.provider.info(), &model_info.slug)
++            || !self.client.responses_websocket_enabled()
++        {
+             return Ok(());
+         }
+         if self.is_websocket_prewarmed().await {
+@@ -2942,7 +3111,9 @@ impl ModelClientSession {
+         let wire_api = self.client.state.provider.info().wire_api;
+         match wire_api {
+             WireApi::Responses => {
+-                if self.client.responses_websocket_enabled() {
++                if !uses_local_claude(self.client.state.provider.info(), &model_info.slug)
++                    && self.client.responses_websocket_enabled()
++                {
+                     let request_trace = current_span_w3c_trace_context();
+                     match self
+                         .stream_responses_websocket(
+diff --git a/codex-rs/core/src/compact.rs b/codex-rs/core/src/compact.rs
+index 907676e..d81c5d4 100644
+--- a/codex-rs/core/src/compact.rs
++++ b/codex-rs/core/src/compact.rs
+@@ -904,24 +904,32 @@ async fn drain_to_completed(
+     phase: CompactionPhase,
+ ) -> CodexResult<CompactionResponse> {
+     let turn_context = step_context.turn.as_ref();
+-    let mut includes_reasoning = turn_context.model_info().use_responses_lite;
++    let settings = if crate::client::uses_local_claude(
++        turn_context.provider.info(),
++        &step_context.settings.model_info.slug,
++    ) || crate::client::uses_local_claude(
++        turn_context.provider.info(),
++        &turn_context.model_info().slug,
++    ) {
++        &step_context.settings
++    } else {
++        &turn_context.initial_settings
++    };
++    let mut includes_reasoning = settings.model_info.use_responses_lite;
+     let cancellation = &step_context.turn_cancellation;
+     let mut stream = request
+         .open(
+             sess,
+             step_context,
+-            &turn_context.model_info().slug,
++            &settings.model_info.slug,
+             cancellation,
+             client_session.open_model_response(
+                 prompt,
+-                turn_context.model_info(),
++                &settings.model_info,
+                 &turn_context.session_telemetry,
+                 SamplingOptions {
+                     reasoning_effort: sess
+-                        .reasoning_effort_for_request(
+-                            &turn_context.initial_settings,
+-                            RequestEffortUsage::Compaction,
+-                        )
++                        .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
+                         .await,
+                     reasoning_summary: turn_context.reasoning_summary(),
+                     service_tier: turn_context.config.service_tier.clone(),
+diff --git a/codex-rs/core/src/session/async_compaction.rs b/codex-rs/core/src/session/async_compaction.rs
+index 3a51f27..1f7a3a9 100644
+--- a/codex-rs/core/src/session/async_compaction.rs
++++ b/codex-rs/core/src/session/async_compaction.rs
+@@ -39,7 +39,7 @@ pub(crate) struct AsyncCompactionState {
+     shutdown_cancellation: CancellationToken,
+ }
+ 
+-pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
++pub(super) fn enabled(sess: &Session, turn_context: &TurnContext, model_slug: &str) -> bool {
+     let features = &turn_context.config.features;
+     features.enabled(Feature::AsyncCompaction)
+         && sess.allows_auto_compaction()
+@@ -47,7 +47,7 @@ pub(super) fn enabled(sess: &Session, turn_context: &TurnContext) -> bool {
+             && turn_context.session_source.is_non_root_agent())
+         && !features.enabled(Feature::TokenBudget)
+         && matches!(
+-            turn_context.provider.capabilities().remote_compaction,
++            turn_context.remote_compaction_support(model_slug),
+             RemoteCompactionSupport::V2
+         )
+ }
+@@ -66,7 +66,7 @@ pub(super) async fn maybe_start(
+     if matches!(phase, CompactionPhase::PreTurn) && turn_state.is_none() {
+         return;
+     }
+-    if !enabled(sess, turn_context)
++    if !enabled(sess, turn_context, &step_context.settings.model_info.slug)
+         || sess.work_budget().is_exhausted()
+         || token_status.token_limit_reached
+         || (matches!(phase, CompactionPhase::PostTurn)
+@@ -158,7 +158,11 @@ pub(super) async fn take_ready(
+     sess: &Session,
+     turn_context: &TurnContext,
+ ) -> Option<Box<BackgroundCompactionCandidate>> {
+-    if !enabled(sess, turn_context) {
++    if !enabled(
++        sess,
++        turn_context,
++        &turn_context.capture_current_model_info().slug,
++    ) {
+         return None;
+     }
+     let mut state = sess.state.lock().await;
+@@ -179,7 +183,11 @@ pub(crate) async fn wait_for_pending(
+     sess: &Session,
+     step_context: &StepContext,
+ ) -> Option<Box<BackgroundCompactionCandidate>> {
+-    if !enabled(sess, &step_context.turn) {
++    if !enabled(
++        sess,
++        &step_context.turn,
++        &step_context.settings.model_info.slug,
++    ) {
+         return None;
+     }
+     let result = {
+diff --git a/codex-rs/core/src/session/startup_prewarm.rs b/codex-rs/core/src/session/startup_prewarm.rs
+index d67f803..e0bab28 100644
+--- a/codex-rs/core/src/session/startup_prewarm.rs
++++ b/codex-rs/core/src/session/startup_prewarm.rs
+@@ -20,6 +20,7 @@ use tracing::instrument;
+ use tracing::warn;
+ 
+ use crate::client::ModelClientSession;
++use crate::client::uses_local_claude;
+ use crate::responses_metadata::CodexResponsesRequestKind;
+ use crate::session::INITIAL_SUBMIT_ID;
+ use crate::session::RequestEffortUsage;
+@@ -223,7 +224,16 @@ impl Session {
+     pub(crate) async fn schedule_startup_prewarm(self: &Arc<Self>, input: PrewarmInput) {
+         let websocket_connect_timeout = self.provider().await.websocket_connect_timeout();
+         let mut state = self.state.lock().await;
+-        if state.shutting_down {
++        if state.shutting_down
++            || uses_local_claude(
++                state.session_configuration.provider.info(),
++                state
++                    .session_configuration
++                    .step_settings
++                    .collaboration_mode
++                    .model(),
++            )
++        {
+             return;
+         }
+         // Publish the warmup before another turn can be admitted. No network work
+@@ -395,6 +405,12 @@ async fn schedule_startup_prewarm_inner(
+     );
+     let startup_cancellation_token = CancellationToken::new();
+     let preconnect_model_info = Arc::clone(startup_turn_context.model_info());
++    if uses_local_claude(
++        startup_turn_context.provider.info(),
++        &preconnect_model_info.slug,
++    ) {
++        return Ok(client_session);
++    }
+     // Spawned subagents inherit the root's selection, with the same feature and model filtering
+     // that capture applies to the actual request.
+     let inherits_root_service_tier = session.inherits_root_service_tier(&startup_turn_context);
+diff --git a/codex-rs/core/src/session/step_context.rs b/codex-rs/core/src/session/step_context.rs
+index d2d0b10..de72750 100644
+--- a/codex-rs/core/src/session/step_context.rs
++++ b/codex-rs/core/src/session/step_context.rs
+@@ -99,7 +99,12 @@ impl StepContext {
+ 
+     /// Feature that selects the tool layout of new windows on this route.
+     pub(crate) fn incremental_tools_feature(&self) -> Option<Feature> {
+-        if self.settings.model_info.use_responses_lite {
++        if crate::client::uses_local_claude(
++            self.turn.provider.info(),
++            &self.settings.model_info.slug,
++        ) {
++            None
++        } else if self.settings.model_info.use_responses_lite {
+             Some(Feature::IncrementalTools)
+         } else {
+             match self.turn.config.model_provider_id.as_str() {
+diff --git a/codex-rs/core/src/session/turn.rs b/codex-rs/core/src/session/turn.rs
+index 9502dd2..757becb 100644
+--- a/codex-rs/core/src/session/turn.rs
++++ b/codex-rs/core/src/session/turn.rs
+@@ -306,7 +306,9 @@ pub(crate) async fn run_turn(
+             .await;
+         // Publish the failure only after prompt hooks finish, so clients cannot react to
+         // an error by steering follow-up input into a turn still preserving its prompt.
+-        let message_prefix = match turn_context.provider.capabilities().remote_compaction {
++        let message_prefix = match turn_context
++            .remote_compaction_support(&turn_context.capture_current_model_info().slug)
++        {
+             RemoteCompactionSupport::V2 => Some("Error running remote compact task".to_string()),
+             RemoteCompactionSupport::Unsupported => None,
+         };
+@@ -506,7 +508,11 @@ pub(crate) async fn run_turn(
+         .await;
+     }
+ 
+-    if super::async_compaction::enabled(&sess, &turn_context) {
++    if super::async_compaction::enabled(
++        &sess,
++        &turn_context,
++        &first_step_context.settings.model_info.slug,
++    ) {
+         let token_status = super::context_window::context_window_token_status(
+             sess.as_ref(),
+             turn_context.as_ref(),
+@@ -1988,7 +1994,7 @@ async fn run_auto_compact(
+         return Ok(true);
+     }
+ 
+-    match turn_context.provider.capabilities().remote_compaction {
++    match turn_context.remote_compaction_support(&step_context.settings.model_info.slug) {
+         RemoteCompactionSupport::V2 => {
+             let has_candidate = candidate.is_some();
+             if !has_candidate {
+diff --git a/codex-rs/core/src/session/turn_context.rs b/codex-rs/core/src/session/turn_context.rs
+index 58bc114..ca65839 100644
+--- a/codex-rs/core/src/session/turn_context.rs
++++ b/codex-rs/core/src/session/turn_context.rs
+@@ -31,6 +31,7 @@ use codex_extension_api::SelectedPluginSnapshot;
+ use codex_file_system::EnvironmentAccess;
+ use codex_file_system::FileSystemEnvironmentAccessor;
+ use codex_file_system::FileSystemSandboxContext;
++use codex_model_provider::RemoteCompactionSupport;
+ use codex_model_provider::SharedModelProvider;
+ use codex_protocol::SessionId;
+ use codex_protocol::ThreadId;
+@@ -671,6 +672,17 @@ impl TurnContext {
+         &self.initial_settings.model_info
+     }
+ 
++    pub(crate) fn remote_compaction_support(&self, model_slug: &str) -> RemoteCompactionSupport {
++        // Remote compaction uses the initial turn settings, which can lag a live model switch.
++        if crate::client::uses_local_claude(self.provider.info(), model_slug)
++            || crate::client::uses_local_claude(self.provider.info(), &self.model_info().slug)
++        {
++            RemoteCompactionSupport::Unsupported
++        } else {
++            self.provider.capabilities().remote_compaction
++        }
++    }
++
+     /// Legacy: returns the frozen initial-turn reasoning-effort selection.
+     /// Step-scoped consumers should use their captured `StepContext::settings`.
+     pub(crate) fn reasoning_effort(&self) -> Option<&ReasoningEffortConfig> {
+diff --git a/codex-rs/core/src/shell_snapshot.rs b/codex-rs/core/src/shell_snapshot.rs
+index 39ef59e..a22e65a 100644
+--- a/codex-rs/core/src/shell_snapshot.rs
++++ b/codex-rs/core/src/shell_snapshot.rs
+@@ -1078,6 +1078,7 @@ async fn run_script_with_timeout(
+         };
+         let mut env = prepared_env.unwrap_or_else(|| std::env::vars().collect());
+         remove_env_value(&mut env, CODEX_TOOL_CALL_ID_ENV_VAR);
++        env.retain(|name, _| !codex_protocol::shell_environment::is_non_inheritable_env_var(name));
+         return sandbox
+             .run(
+                 args,
+diff --git a/codex-rs/core/src/tasks/compact.rs b/codex-rs/core/src/tasks/compact.rs
+index 4def1d1..18e00ff 100644
+--- a/codex-rs/core/src/tasks/compact.rs
++++ b/codex-rs/core/src/tasks/compact.rs
+@@ -61,7 +61,7 @@ impl SessionTask for CompactTask {
+             return Ok(None);
+         }
+ 
+-        let result = match ctx.provider.capabilities().remote_compaction {
++        let result = match ctx.remote_compaction_support(&step_context.settings.model_info.slug) {
+             RemoteCompactionSupport::V2 => {
+                 emit_compact_metric(
+                     &session.services.session_telemetry,
+diff --git a/codex-rs/models-manager/src/manager.rs b/codex-rs/models-manager/src/manager.rs
+index 9881d5c..dfda977 100644
+--- a/codex-rs/models-manager/src/manager.rs
++++ b/codex-rs/models-manager/src/manager.rs
+@@ -49,7 +49,24 @@ const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
+ // The embedded catalog cannot change during this process. Preserve the existing empty fallback
+ // on parse failure, and share the parsed data until a caller needs an owned catalog to mutate.
+ static BUNDLED_MODELS: LazyLock<Vec<ModelInfo>> =
+-    LazyLock::new(|| load_remote_models_from_file().unwrap_or_default());
++    LazyLock::new(|| with_local_claude(load_remote_models_from_file().unwrap_or_default()));
++
++// Merge only into in-memory snapshots. The provider cache and its ETag stay authoritative for GPT.
++fn with_local_claude(mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
++    static LOCAL: LazyLock<Vec<ModelInfo>> = LazyLock::new(|| {
++        std::env::var("CODEX_LOCAL_CLAUDE_MODELS")
++            .ok()
++            .and_then(|json| serde_json::from_str::<ModelsResponse>(&json).ok())
++            .map(|catalog| catalog.models)
++            .unwrap_or_default()
++    });
++    for model in LOCAL.iter() {
++        if model.slug.starts_with("claude-") && !models.iter().any(|m| m.slug == model.slug) {
++            models.push(model.clone());
++        }
++    }
++    models
++}
+ 
+ /// Remote endpoint used by the OpenAI-compatible model manager.
+ ///
+@@ -1022,7 +1039,12 @@ impl OpenAiModelsManager {
+         }
+         let refreshed = Arc::new(RefreshedModelCatalog {
+             identity: identity.clone(),
+-            models: models.clone().into(),
++            models: if matches!(self.catalog_source, CatalogSource::Default) {
++                with_local_claude(models.clone())
++            } else {
++                models.clone()
++            }
++            .into(),
+         });
+         let entry = ModelsCacheEntry {
+             fetched_at: Utc::now(),
+@@ -1117,6 +1139,9 @@ impl OpenAiModelsManager {
+             }
+             entry.models = models;
+         }
++        if matches!(self.catalog_source, CatalogSource::Default) {
++            entry.models = with_local_claude(std::mem::take(&mut entry.models));
++        }
+         catalog.generation = current.generation.wrapping_add(1);
+         *current = catalog;
+         true
+diff --git a/codex-rs/protocol/src/shell_environment.rs b/codex-rs/protocol/src/shell_environment.rs
+index 833800c..4244bb8 100644
+--- a/codex-rs/protocol/src/shell_environment.rs
++++ b/codex-rs/protocol/src/shell_environment.rs
+@@ -17,6 +17,9 @@ pub const OPENAI_WORKLOAD_IDENTITY_CONTEXT_ENV_VAR: &str = "OPENAI_WORKLOAD_IDEN
+ 
+ /// Environment variables that model-reachable child processes must not inherit.
+ pub const NON_INHERITABLE_ENV_VARS: &[&str] = &[
++    "CODEX_LOCAL_CLAUDE_MODELS",
++    "CODEX_LOCAL_CLAUDE_PORT",
++    "CODEX_LOCAL_CLAUDE_TOKEN",
+     CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN_ENV_VAR,
+     "NODE_REPL_AUTH_TOKEN",
+     "CODEX_GUARDIAN_DECISIONS_API_KEY",
