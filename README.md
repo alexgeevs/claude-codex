@@ -1,6 +1,6 @@
 # Claude in Codex
 
-Claude Codex adds Claude to Codex using the official [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/overview) from Anthropic, and can run against your Claude subscription quota.
+Claude in Codex adds Claude to Codex using the official [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/overview) from Anthropic, and can run against your Claude subscription quota.
 
 This is beneficial for model diversification, in part because of how conservative some GPT models can be, but also because of the rather scandalous manoeuvres Claude Code sometimes performs.
 
