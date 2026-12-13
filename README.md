@@ -1,4 +1,4 @@
-# Claude Codex
+# Claude in Codex
 
 Claude Codex adds Claude to Codex using the official [Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/overview) from Anthropic, and can run against your Claude subscription quota.
 
